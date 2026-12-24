@@ -27,6 +27,11 @@ struct AlternativeLoginMethodsView: View {
     /// State toggle for presenting the QR code scanner sheet.
     ///
     @State var isPresentingCodeScanner = false
+
+    ///
+    /// The scan result, held back until the scanner sheet is gone. An alert raised while the sheet is up would not show.
+    ///
+    @State private var scanResult: Result<ScanResult, ScanError>?
     #endif
 
     ///
@@ -72,7 +77,15 @@ struct AlternativeLoginMethodsView: View {
                         Text(String(localized: "Scan QR Code", comment: "Button label"))
                     }
                     .padding()
-                    .codeScannerSheet(isPresented: $isPresentingCodeScanner, scanHandler)
+                    .codeScannerSheet(isPresented: $isPresentingCodeScanner, onDismiss: {
+                        if let scanResult {
+                            self.scanResult = nil
+                            scanHandler(scanResult)
+                        }
+                    }, { result in
+                        scanResult = result
+                        isPresentingCodeScanner = false
+                    })
                     #endif
 
                     if sharedAccounts.isEmpty == false {

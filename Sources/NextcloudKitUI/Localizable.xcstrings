@@ -4400,6 +4400,9 @@
         }
       }
     },
+    "This app can only sign in to %@." : {
+      "comment" : "Error message when a QR code or account names another server. The placeholder is a host name."
+    },
     "This change will replace the individual permission settings of all recipients in this share." : {
       "comment" : "Explanation shown before propagating top-level permission changes to every recipient.",
       "localizations" : {
