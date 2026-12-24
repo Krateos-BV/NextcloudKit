@@ -4400,6 +4400,17 @@
         }
       }
     },
+    "Sign-in could not be completed. Please try again." : {
+      "comment" : "This is an error message.",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sign-in could not be completed. Please try again."
+          }
+        }
+      }
+    },
     "This app can only sign in to %@." : {
       "comment" : "Error message when a QR code or account names another server. The placeholder is a host name."
     },

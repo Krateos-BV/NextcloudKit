@@ -22,12 +22,15 @@ final class LoginFlowModel: QRCodeParsing, URLSanitizing {
     private let loginClientName: String?
     private let addAccount: AddAccountHandler
 
+    private let loginFlowPathPrefixes: [String]
+
     /// Set when the app only allows signing in to one server.
     private let serverLock: ServerLock?
 
-    init(userAgent: String?, loginClientName: String? = nil, defaultServerAddress: String? = nil, lockServerAddress: Bool = false, addAccount: @escaping AddAccountHandler) {
+    init(userAgent: String?, loginClientName: String? = nil, defaultServerAddress: String? = nil, lockServerAddress: Bool = false, loginFlowPathPrefixes: [String] = [], addAccount: @escaping AddAccountHandler) {
         self.userAgent = userAgent
         self.loginClientName = loginClientName
+        self.loginFlowPathPrefixes = loginFlowPathPrefixes
         self.addAccount = addAccount
         if lockServerAddress, let defaultServerAddress {
             self.serverLock = ServerLock(defaultServerAddress)
@@ -60,6 +63,23 @@ final class LoginFlowModel: QRCodeParsing, URLSanitizing {
     var loginAddress: URL?
 
     private var pollingTask: Task<Void, Never>?
+
+    /// The server of the current login flow, to request a new one from it.
+    private var flowServer: URL?
+
+    /// How often the current login flow was started again because the web view left it.
+    private var restartCount = 0
+
+    /// Whether a new flow is being requested.
+    private var isRestarting = false
+
+    /// A server which never leads back to the flow must not restart it forever.
+    static let maximumRestarts = 2
+
+    /// The pages of the current login flow, or `nil` if leaving it is not watched.
+    var flowPages: LoginFlowPages? {
+        loginAddress.flatMap { LoginFlowPages(loginURL: $0, pathPrefixes: loginFlowPathPrefixes) }
+    }
 
     // MARK: - Login flow
 
@@ -96,6 +116,9 @@ final class LoginFlowModel: QRCodeParsing, URLSanitizing {
         }
 
         isActive = true
+        flowServer = serverURL
+        restartCount = 0
+        isRestarting = false
 
         Task {
             do {
@@ -119,6 +142,44 @@ final class LoginFlowModel: QRCodeParsing, URLSanitizing {
         }
     }
 
+    ///
+    /// Request a new login flow and show it in the web view which left the previous one.
+    /// The web view keeps its session, so a user who already signed in only has to grant access.
+    ///
+    func restartLoginFlow() {
+        guard isPresentingWebView, isRestarting == false, let flowServer else {
+            return
+        }
+
+        guard restartCount < Self.maximumRestarts else {
+            cancel()
+            present(error: String(localized: "Sign-in could not be completed. Please try again.", comment: "This is an error message."))
+            return
+        }
+
+        restartCount += 1
+        isRestarting = true
+
+        Task {
+            do {
+                let (endpoint, login, token) = try await NextcloudKit.shared.getLoginFlowV2(serverUrl: flowServer.absoluteString, options: loginFlowOptions)
+
+                isRestarting = false
+
+                // The web view may have been dismissed meanwhile.
+                guard isPresentingWebView else {
+                    return
+                }
+
+                startPolling(token: token, endpoint: endpoint)
+                loginAddress = login
+            } catch {
+                isRestarting = false
+                endLogin(error)
+            }
+        }
+    }
+
     private func startPolling(token: String, endpoint: URL) {
         pollingTask?.cancel()
 
@@ -129,6 +190,11 @@ final class LoginFlowModel: QRCodeParsing, URLSanitizing {
 
             while Task.isCancelled == false {
                 let poll = await NextcloudKit.shared.getLoginFlowV2PollAsync(token: token, endpoint: endpoint.absoluteString, options: options)
+
+                // A flow which was replaced or dismissed must not end its successor.
+                if Task.isCancelled {
+                    return
+                }
 
                 if poll.error == .success,
                    let server = poll.server, let host = URL(string: server),
