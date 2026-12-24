@@ -19,13 +19,15 @@ import SwiftUI
 @Observable
 final class LoginFlowModel: QRCodeParsing, URLSanitizing {
     private let userAgent: String?
+    private let loginClientName: String?
     private let addAccount: AddAccountHandler
 
     /// Set when the app only allows signing in to one server.
     private let serverLock: ServerLock?
 
-    init(userAgent: String?, defaultServerAddress: String? = nil, lockServerAddress: Bool = false, addAccount: @escaping AddAccountHandler) {
+    init(userAgent: String?, loginClientName: String? = nil, defaultServerAddress: String? = nil, lockServerAddress: Bool = false, addAccount: @escaping AddAccountHandler) {
         self.userAgent = userAgent
+        self.loginClientName = loginClientName
         self.addAccount = addAccount
         if lockServerAddress, let defaultServerAddress {
             self.serverLock = ServerLock(defaultServerAddress)
@@ -60,6 +62,14 @@ final class LoginFlowModel: QRCodeParsing, URLSanitizing {
     private var pollingTask: Task<Void, Never>?
 
     // MARK: - Login flow
+
+    ///
+    /// Options of the request which opens a login flow, and of no other request. The server keeps its
+    /// `User-Agent` as the name of the client, shown on the grant page and in the security settings.
+    ///
+    var loginFlowOptions: NKRequestOptions {
+        NKRequestOptions(customUserAgent: loginClientName ?? userAgent)
+    }
 
     ///
     /// Sanitize the entered server address and start the login flow.
@@ -97,7 +107,7 @@ final class LoginFlowModel: QRCodeParsing, URLSanitizing {
                     throw error
                 }
 
-                let (endpoint, login, token) = try await NextcloudKit.shared.getLoginFlowV2(serverUrl: serverURL.absoluteString, options: options)
+                let (endpoint, login, token) = try await NextcloudKit.shared.getLoginFlowV2(serverUrl: serverURL.absoluteString, options: loginFlowOptions)
 
                 startPolling(token: token, endpoint: endpoint)
 
