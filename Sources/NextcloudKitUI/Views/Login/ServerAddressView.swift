@@ -31,7 +31,7 @@ public struct ServerAddressView: View {
     ///     - sharedAccounts: Any shared accounts from the app group being available for selection and faster login.
     ///     - userAgent: An optional user agent string to override the one used by ``WKWebView``.
     ///     - defaultServerAddress: An optional address to pre-fill the server address field with, for branded apps that lock their users to a single server. Left empty (`nil`) by default, matching prior behavior.
-    ///     - lockServerAddress: When `true`, the server address field is pre-filled and non-editable — only meaningful together with `defaultServerAddress`. The submit button, QR code scan and shared-account selection remain available. Defaults to `false`, matching prior behavior.
+    ///     - lockServerAddress: When `true`, the server address field is pre-filled and non-editable — only meaningful together with `defaultServerAddress`. The submit button, QR code scan and shared-account selection remain available, but only accept that same server over HTTPS: shared accounts on other servers are not offered and a QR code naming one is refused. Defaults to `false`, matching prior behavior.
     ///     - loginNavigationPolicy: Restricts which pages the login web view may navigate to, for branded apps that must keep users on their sign-in pages. Defaults to ``WebNavigationPolicy/unrestricted``, matching prior behavior.
     ///     - addAccount: see ``AddAccountHandler``.
     ///
@@ -42,7 +42,7 @@ public struct ServerAddressView: View {
         self.userAgent = userAgent
         self.lockServerAddress = lockServerAddress
         self.loginNavigationPolicy = loginNavigationPolicy
-        self._model = State(initialValue: LoginFlowModel(userAgent: userAgent, defaultServerAddress: defaultServerAddress, addAccount: addAccount))
+        self._model = State(initialValue: LoginFlowModel(userAgent: userAgent, defaultServerAddress: defaultServerAddress, lockServerAddress: lockServerAddress, addAccount: addAccount))
     }
 
     // MARK: - Environment
@@ -155,10 +155,11 @@ public struct ServerAddressView: View {
                 Spacer()
 
                 // Buttons for QR code and shared accounts.
+                let offeredAccounts = sharedAccounts.filter { model.permits($0.host) }
                 #if os(iOS)
-                AlternativeLoginMethodsView(sharedAccounts: sharedAccounts, scanHandler: { model.handleQRCodeScan($0) }, selectionHandler: { model.selectSharedAccount($0) })
+                AlternativeLoginMethodsView(sharedAccounts: offeredAccounts, scanHandler: { model.handleQRCodeScan($0) }, selectionHandler: { model.selectSharedAccount($0) })
                 #else
-                AlternativeLoginMethodsView(sharedAccounts: sharedAccounts, selectionHandler: { model.selectSharedAccount($0) })
+                AlternativeLoginMethodsView(sharedAccounts: offeredAccounts, selectionHandler: { model.selectSharedAccount($0) })
                 #endif
 
                 Spacer()
