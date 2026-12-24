@@ -21,6 +21,7 @@ public struct ServerAddressView: View {
     let userAgent: String?
     let lockServerAddress: Bool
     let loginNavigationPolicy: WebNavigationPolicy
+    let webViewApplicationName: String?
 
     ///
     /// Create a new server address view.
@@ -30,19 +31,23 @@ public struct ServerAddressView: View {
     ///     - brandImage: The image to display on top of the server address view. Falls back to an SF Symbol placeholder in case of `nil`.
     ///     - sharedAccounts: Any shared accounts from the app group being available for selection and faster login.
     ///     - userAgent: An optional user agent string to override the one used by ``WKWebView``.
+    ///     - loginClientName: An optional name for the server to show for this app when it asks to grant access. It is sent as the user agent of the login flow request only. Defaults to `nil`, which sends `userAgent`.
     ///     - defaultServerAddress: An optional address to pre-fill the server address field with, for branded apps that lock their users to a single server. Left empty (`nil`) by default, matching prior behavior.
-    ///     - lockServerAddress: When `true`, the server address field is pre-filled and non-editable — only meaningful together with `defaultServerAddress`. The submit button, QR code scan and shared-account selection remain available. Defaults to `false`, matching prior behavior.
+    ///     - lockServerAddress: When `true`, the server address field is pre-filled and non-editable — only meaningful together with `defaultServerAddress`. The submit button, QR code scan and shared-account selection remain available, but only accept that same server over HTTPS: shared accounts on other servers are not offered and a QR code naming one is refused. Defaults to `false`, matching prior behavior.
     ///     - loginNavigationPolicy: Restricts which pages the login web view may navigate to, for branded apps that must keep users on their sign-in pages. Defaults to ``WebNavigationPolicy/unrestricted``, matching prior behavior.
+    ///     - webViewApplicationName: An optional app name for the login web view to append to a browser user agent, instead of replacing the user agent with `userAgent`, which servers may reject as an unsupported browser. Defaults to `nil`, matching prior behavior.
+    ///     - loginFlowPathPrefixes: The server paths which belong to signing in, such as `/login`. When the login web view ends up on another page of the server, a new login flow is started. See ``LoginFlowPages``. Empty by default, which does not watch the pages.
     ///     - addAccount: see ``AddAccountHandler``.
     ///
-    public init(backgroundColor: Binding<Color>, brandImage: Image, sharedAccounts: [SharedAccount], userAgent: String? = nil, defaultServerAddress: String? = nil, lockServerAddress: Bool = false, loginNavigationPolicy: WebNavigationPolicy = .unrestricted, addAccount: @escaping AddAccountHandler) {
+    public init(backgroundColor: Binding<Color>, brandImage: Image, sharedAccounts: [SharedAccount], userAgent: String? = nil, loginClientName: String? = nil, defaultServerAddress: String? = nil, lockServerAddress: Bool = false, loginNavigationPolicy: WebNavigationPolicy = .unrestricted, webViewApplicationName: String? = nil, loginFlowPathPrefixes: [String] = [], addAccount: @escaping AddAccountHandler) {
         self._backgroundColor = backgroundColor
         self.brandImage = brandImage
         self.sharedAccounts = sharedAccounts
         self.userAgent = userAgent
         self.lockServerAddress = lockServerAddress
         self.loginNavigationPolicy = loginNavigationPolicy
-        self._model = State(initialValue: LoginFlowModel(userAgent: userAgent, defaultServerAddress: defaultServerAddress, addAccount: addAccount))
+        self.webViewApplicationName = webViewApplicationName
+        self._model = State(initialValue: LoginFlowModel(userAgent: userAgent, loginClientName: loginClientName, defaultServerAddress: defaultServerAddress, lockServerAddress: lockServerAddress, loginFlowPathPrefixes: loginFlowPathPrefixes, addAccount: addAccount))
     }
 
     // MARK: - Environment
@@ -155,10 +160,11 @@ public struct ServerAddressView: View {
                 Spacer()
 
                 // Buttons for QR code and shared accounts.
+                let offeredAccounts = sharedAccounts.filter { model.permits($0.host) }
                 #if os(iOS)
-                AlternativeLoginMethodsView(sharedAccounts: sharedAccounts, scanHandler: { model.handleQRCodeScan($0) }, selectionHandler: { model.selectSharedAccount($0) })
+                AlternativeLoginMethodsView(sharedAccounts: offeredAccounts, scanHandler: { model.handleQRCodeScan($0) }, selectionHandler: { model.selectSharedAccount($0) })
                 #else
-                AlternativeLoginMethodsView(sharedAccounts: sharedAccounts, selectionHandler: { model.selectSharedAccount($0) })
+                AlternativeLoginMethodsView(sharedAccounts: offeredAccounts, selectionHandler: { model.selectSharedAccount($0) })
                 #endif
 
                 Spacer()
@@ -169,7 +175,7 @@ public struct ServerAddressView: View {
             .safeAreaPadding(.all)
         }
         .ignoresSafeArea()
-        .webSheet(initialURL: $model.loginAddress, isPresented: $model.isPresentingWebView, userAgent: userAgent, navigationPolicy: loginNavigationPolicy, onDismiss: { model.cancel() })
+        .webSheet(initialURL: $model.loginAddress, isPresented: $model.isPresentingWebView, userAgent: userAgent, navigationPolicy: loginNavigationPolicy, applicationName: webViewApplicationName, flowPages: model.flowPages, onLeftFlow: { model.restartLoginFlow() }, onDismiss: { model.cancel() })
         .alert(String(localized: "Login Failed", comment: "Alert title"), isPresented: $model.isPresentingAlert) {
             Button(role: .cancel) {
                 model.errorMessage = nil

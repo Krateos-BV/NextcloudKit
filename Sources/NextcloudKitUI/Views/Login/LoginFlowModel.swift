@@ -19,11 +19,24 @@ import SwiftUI
 @Observable
 final class LoginFlowModel: QRCodeParsing, URLSanitizing {
     private let userAgent: String?
+    private let loginClientName: String?
     private let addAccount: AddAccountHandler
 
-    init(userAgent: String?, defaultServerAddress: String? = nil, addAccount: @escaping AddAccountHandler) {
+    private let loginFlowPathPrefixes: [String]
+
+    /// Set when the app only allows signing in to one server.
+    private let serverLock: ServerLock?
+
+    init(userAgent: String?, loginClientName: String? = nil, defaultServerAddress: String? = nil, lockServerAddress: Bool = false, loginFlowPathPrefixes: [String] = [], addAccount: @escaping AddAccountHandler) {
         self.userAgent = userAgent
+        self.loginClientName = loginClientName
+        self.loginFlowPathPrefixes = loginFlowPathPrefixes
         self.addAccount = addAccount
+        if lockServerAddress, let defaultServerAddress {
+            self.serverLock = ServerLock(defaultServerAddress)
+        } else {
+            self.serverLock = nil
+        }
         if let defaultServerAddress {
             self.enteredServerAddress = defaultServerAddress
         }
@@ -51,7 +64,32 @@ final class LoginFlowModel: QRCodeParsing, URLSanitizing {
 
     private var pollingTask: Task<Void, Never>?
 
+    /// The server of the current login flow, to request a new one from it.
+    private var flowServer: URL?
+
+    /// How often the current login flow was started again because the web view left it.
+    private var restartCount = 0
+
+    /// Whether a new flow is being requested.
+    private var isRestarting = false
+
+    /// A server which never leads back to the flow must not restart it forever.
+    static let maximumRestarts = 2
+
+    /// The pages of the current login flow, or `nil` if leaving it is not watched.
+    var flowPages: LoginFlowPages? {
+        loginAddress.flatMap { LoginFlowPages(loginURL: $0, pathPrefixes: loginFlowPathPrefixes) }
+    }
+
     // MARK: - Login flow
+
+    ///
+    /// Options of the request which opens a login flow, and of no other request. The server keeps its
+    /// `User-Agent` as the name of the client, shown on the grant page and in the security settings.
+    ///
+    var loginFlowOptions: NKRequestOptions {
+        NKRequestOptions(customUserAgent: loginClientName ?? userAgent)
+    }
 
     ///
     /// Sanitize the entered server address and start the login flow.
@@ -73,7 +111,14 @@ final class LoginFlowModel: QRCodeParsing, URLSanitizing {
     /// Check the server, request the login flow, present its web page and begin polling.
     ///
     func start(serverURL: URL) {
+        guard let serverURL = permittedServer(serverURL) else {
+            return
+        }
+
         isActive = true
+        flowServer = serverURL
+        restartCount = 0
+        isRestarting = false
 
         Task {
             do {
@@ -85,13 +130,51 @@ final class LoginFlowModel: QRCodeParsing, URLSanitizing {
                     throw error
                 }
 
-                let (endpoint, login, token) = try await NextcloudKit.shared.getLoginFlowV2(serverUrl: serverURL.absoluteString, options: options)
+                let (endpoint, login, token) = try await NextcloudKit.shared.getLoginFlowV2(serverUrl: serverURL.absoluteString, options: loginFlowOptions)
 
                 startPolling(token: token, endpoint: endpoint)
 
                 loginAddress = login
                 isPresentingWebView = true
             } catch {
+                endLogin(error)
+            }
+        }
+    }
+
+    ///
+    /// Request a new login flow and show it in the web view which left the previous one.
+    /// The web view keeps its session, so a user who already signed in only has to grant access.
+    ///
+    func restartLoginFlow() {
+        guard isPresentingWebView, isRestarting == false, let flowServer else {
+            return
+        }
+
+        guard restartCount < Self.maximumRestarts else {
+            cancel()
+            present(error: String(localized: "Sign-in could not be completed. Please try again.", comment: "This is an error message."))
+            return
+        }
+
+        restartCount += 1
+        isRestarting = true
+
+        Task {
+            do {
+                let (endpoint, login, token) = try await NextcloudKit.shared.getLoginFlowV2(serverUrl: flowServer.absoluteString, options: loginFlowOptions)
+
+                isRestarting = false
+
+                // The web view may have been dismissed meanwhile.
+                guard isPresentingWebView else {
+                    return
+                }
+
+                startPolling(token: token, endpoint: endpoint)
+                loginAddress = login
+            } catch {
+                isRestarting = false
                 endLogin(error)
             }
         }
@@ -107,6 +190,11 @@ final class LoginFlowModel: QRCodeParsing, URLSanitizing {
 
             while Task.isCancelled == false {
                 let poll = await NextcloudKit.shared.getLoginFlowV2PollAsync(token: token, endpoint: endpoint.absoluteString, options: options)
+
+                // A flow which was replaced or dismissed must not end its successor.
+                if Task.isCancelled {
+                    return
+                }
 
                 if poll.error == .success,
                    let server = poll.server, let host = URL(string: server),
@@ -158,6 +246,33 @@ final class LoginFlowModel: QRCodeParsing, URLSanitizing {
         isPresentingAlert = true
     }
 
+    // MARK: - Server lock
+
+    ///
+    /// Whether `url` may be signed in to. Without a lock, every server may.
+    ///
+    func permits(_ url: URL) -> Bool {
+        serverLock?.permits(url) ?? true
+    }
+
+    ///
+    /// The address to sign in to when `url` was asked for. With a lock this is the locked address itself.
+    /// Returns `nil` and tells the user if `url` is a different server.
+    ///
+    private func permittedServer(_ url: URL) -> URL? {
+        guard let serverLock else {
+            return url
+        }
+
+        guard serverLock.permits(url), let lockedURL = serverLock.serverURL else {
+            let server = serverLock.serverURL?.host ?? "?"
+            present(error: String(localized: "This app can only sign in to \(server).", comment: "Error message when a QR code or account names another server. The placeholder is a host name."))
+            return nil
+        }
+
+        return lockedURL
+    }
+
     // MARK: - QR code
 
     #if os(iOS)
@@ -175,27 +290,32 @@ final class LoginFlowModel: QRCodeParsing, URLSanitizing {
         do {
             let credentials = try parseLogin(code)
 
+            // Checked before anything is sent: a onetime token must not reach another server.
+            guard let host = permittedServer(credentials.host) else {
+                return
+            }
+
             switch credentials.kind {
             case .login:
-                addAccount(credentials.host, credentials.user, credentials.password)
+                addAccount(host, credentials.user, credentials.password)
             case .onetimeLogin:
-                exchangeOnetimeToken(credentials)
+                exchangeOnetimeToken(credentials, on: host)
             }
         } catch {
             present(error: error.localizedDescription)
         }
     }
 
-    private func exchangeOnetimeToken(_ credentials: ParsedLoginCredentials) {
+    private func exchangeOnetimeToken(_ credentials: ParsedLoginCredentials, on host: URL) {
         isActive = true
 
         Task {
-            let result = await NextcloudKit.shared.getAppPasswordOnetimeAsync(url: credentials.host.absoluteString, user: credentials.user, onetimeToken: credentials.password, userAgent: userAgent)
+            let result = await NextcloudKit.shared.getAppPasswordOnetimeAsync(url: host.absoluteString, user: credentials.user, onetimeToken: credentials.password, userAgent: userAgent)
 
             isActive = false
 
             if result.error == .success, let token = result.token {
-                addAccount(credentials.host, credentials.user, token)
+                addAccount(host, credentials.user, token)
             } else {
                 present(error: result.error.errorDescription)
             }
@@ -205,6 +325,11 @@ final class LoginFlowModel: QRCodeParsing, URLSanitizing {
     // MARK: - Shared accounts
 
     func selectSharedAccount(_ account: SharedAccount) {
+        // Refused before the address field changes, as a locked field could not be corrected by the user.
+        guard permittedServer(account.host) != nil else {
+            return
+        }
+
         enteredServerAddress = account.host.absoluteString
         // Username prefill on the login URL is disabled until https://github.com/nextcloud/server/issues/59874 is resolved.
         logIn()
