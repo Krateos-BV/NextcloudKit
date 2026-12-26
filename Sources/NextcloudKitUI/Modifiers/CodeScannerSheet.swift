@@ -15,15 +15,17 @@ struct CodeScannerSheet: ViewModifier {
     @Environment(\.dismiss) private var dismiss
 
     @Binding var isPresentingCodeScanner: Bool
+    let onDismiss: () -> Void
     let completionHandler: (Result<ScanResult, ScanError>) -> Void
 
-    init(isPresented: Binding<Bool>, _ completionHandler: @escaping (Result<ScanResult, ScanError>) -> Void) {
+    init(isPresented: Binding<Bool>, onDismiss: @escaping () -> Void, _ completionHandler: @escaping (Result<ScanResult, ScanError>) -> Void) {
         self._isPresentingCodeScanner = isPresented
+        self.onDismiss = onDismiss
         self.completionHandler = completionHandler
     }
 
     func body(content: Content) -> some View {
-        content.sheet(isPresented: $isPresentingCodeScanner) {
+        content.sheet(isPresented: $isPresentingCodeScanner, onDismiss: onDismiss) {
             NavigationStack {
                 CodeScannerView(codeTypes: [.qr], scanMode: .once, showViewfinder: true, completion: completionHandler)
                 .ignoresSafeArea()
@@ -40,8 +42,8 @@ extension View {
     ///
     /// See ``CodeScannerSheet`` for its implementation.
     ///
-    func codeScannerSheet(isPresented: Binding<Bool>, _ completionHandler: @escaping (Result<ScanResult, ScanError>) -> Void) -> some View {
-        modifier(CodeScannerSheet(isPresented: isPresented, completionHandler))
+    func codeScannerSheet(isPresented: Binding<Bool>, onDismiss: @escaping () -> Void = {}, _ completionHandler: @escaping (Result<ScanResult, ScanError>) -> Void) -> some View {
+        modifier(CodeScannerSheet(isPresented: isPresented, onDismiss: onDismiss, completionHandler))
     }
 }
 
