@@ -29,24 +29,60 @@ public struct WebView: ViewRepresentable {
 
     let navigationPolicy: WebNavigationPolicy
 
-    public init(initialURL: Binding<URL?>, userAgent: String? = nil, navigationPolicy: WebNavigationPolicy = .unrestricted) {
+    let applicationName: String?
+
+    let flowPages: LoginFlowPages?
+
+    let onLeftFlow: (@MainActor () -> Void)?
+
+    ///
+    /// - Parameters:
+    ///     - initialURL: The page to load.
+    ///     - userAgent: Replaces the user agent of WebKit as a whole. Ignored when `applicationName` is set.
+    ///     - navigationPolicy: Restricts which pages can be reached.
+    ///     - applicationName: Keeps a browser user agent which servers recognise and appends this name to it.
+    ///     - flowPages: The pages of the login flow shown, if any.
+    ///     - onLeftFlow: Called instead of showing a page which is not one of `flowPages`.
+    ///
+    public init(initialURL: Binding<URL?>, userAgent: String? = nil, navigationPolicy: WebNavigationPolicy = .unrestricted, applicationName: String? = nil, flowPages: LoginFlowPages? = nil, onLeftFlow: (@MainActor () -> Void)? = nil) {
         self._initialURL = initialURL
         self.userAgent = userAgent
         self.navigationPolicy = navigationPolicy
+        self.applicationName = applicationName
+        self.flowPages = flowPages
+        self.onLeftFlow = onLeftFlow
+    }
+
+    ///
+    /// The part following the WebKit user agent. Its own default lacks the `Version` and `Safari` tokens by which
+    /// servers recognise a browser, and on iPad nothing else in the user agent tells the system version.
+    ///
+    static func applicationNameForUserAgent(_ applicationName: String, version: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion) -> String {
+        #if os(macOS)
+        let browser = "Safari/605.1.15"
+        #else
+        let browser = "Mobile/15E148 Safari/604.1"
+        #endif
+
+        return "Version/\(version.majorVersion).\(version.minorVersion) \(browser) \(applicationName)"
     }
 
     public func makeCoordinator() -> Coordinator {
-        Coordinator(navigationPolicy: navigationPolicy)
+        Coordinator(navigationPolicy: navigationPolicy, flowPages: flowPages, onLeftFlow: onLeftFlow)
     }
 
     func makeView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
 
+        if let applicationName {
+            configuration.applicationNameForUserAgent = Self.applicationNameForUserAgent(applicationName)
+        }
+
         let webView = WKWebView(frame: CGRect.zero, configuration: configuration)
         webView.isInspectable = true
 
-        if let userAgent {
+        if applicationName == nil, let userAgent {
             webView.customUserAgent = userAgent
         }
 
@@ -57,10 +93,15 @@ public struct WebView: ViewRepresentable {
 
     func updateView(_ webView: WKWebView, context: Context) {
         context.coordinator.navigationPolicy = navigationPolicy
+        context.coordinator.flowPages = flowPages
+        context.coordinator.onLeftFlow = onLeftFlow
 
-        guard let initialURL = initialURL else {
+        // SwiftUI updates the view for unrelated reasons too. Loading again would throw away what the user is doing.
+        guard let initialURL = initialURL, initialURL != context.coordinator.loadedURL else {
             return
         }
+
+        context.coordinator.loadedURL = initialURL
 
         let request = URLRequest(url: initialURL)
         webView.load(request)
@@ -101,8 +142,28 @@ public struct WebView: ViewRepresentable {
     public final class Coordinator: NSObject, WKNavigationDelegate {
         var navigationPolicy: WebNavigationPolicy
 
-        init(navigationPolicy: WebNavigationPolicy) {
+        var flowPages: LoginFlowPages?
+
+        /// The `initialURL` which was loaded last.
+        var loadedURL: URL?
+
+        var onLeftFlow: (@MainActor () -> Void)?
+
+        init(navigationPolicy: WebNavigationPolicy, flowPages: LoginFlowPages? = nil, onLeftFlow: (@MainActor () -> Void)? = nil) {
             self.navigationPolicy = navigationPolicy
+            self.flowPages = flowPages
+            self.onLeftFlow = onLeftFlow
+        }
+
+        ///
+        /// Whether a page the server is about to show ends the flow. Redirects do not count, only the page they end on.
+        ///
+        func hasLeftFlow(_ url: URL?, isMainFrame: Bool) -> Bool {
+            guard isMainFrame, let url, let flowPages else {
+                return false
+            }
+
+            return flowPages.contains(url) == false
         }
 
         ///
@@ -136,6 +197,17 @@ public struct WebView: ViewRepresentable {
         public func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
             let allowed = shouldAllow(navigationAction.request.url, isMainFrame: navigationAction.targetFrame?.isMainFrame)
             decisionHandler(allowed ? .allow : .cancel)
+        }
+
+        @objc(webView:decidePolicyForNavigationResponse:decisionHandler:)
+        public func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping @MainActor @Sendable (WKNavigationResponsePolicy) -> Void) {
+            guard hasLeftFlow(navigationResponse.response.url, isMainFrame: navigationResponse.isForMainFrame) else {
+                decisionHandler(.allow)
+                return
+            }
+
+            decisionHandler(.cancel)
+            onLeftFlow?()
         }
     }
 }
